@@ -1,0 +1,170 @@
+name: Deploy (test)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      destroy:
+        description: Destroy tenant IaC resources for this environment
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: deploy-test
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  TF_ENV: "test"
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: '0'
+
+jobs:
+  deploy:
+    name: "Deploy to Test (test)"
+    if: github.ref == 'refs/heads/main'
+    runs-on: "ubuntu-latest"
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    # `<factory_env>` is restricted to protected branches by Backstage; add Required Reviewers for staging/production.
+    environment: "test"
+    env:
+      TF_VAR_project_id: ${{ vars.PROJECT_ID }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Day-1 Handoff Readiness
+        id: precheck
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DESTROY_INPUT: ${{ inputs.destroy }}
+          PENDING_VALUE: "pending-handoff"
+          PROJECT_ID: ${{ vars.PROJECT_ID }}
+          DEFAULT_REGION: "europe-west3"
+        run: |
+          set -euo pipefail
+          if [ "${DESTROY_INPUT}" = "true" ]; then
+            if [ -z "${PROJECT_ID:-}" ] || [ "${PROJECT_ID}" = "${PENDING_VALUE}" ]; then
+              echo "::notice::Skipping destroy because vars.PROJECT_ID is empty or pending."
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "destroy=true" >> "$GITHUB_OUTPUT"
+            if [ -d "environments/${TF_ENV}" ]; then
+              echo "working_directory=environments/${TF_ENV}" >> "$GITHUB_OUTPUT"
+              echo "allow_missing_lockfile=false" >> "$GITHUB_OUTPUT"
+            else
+              TF_DESTROY_DIR="${RUNNER_TEMP}/tf-destroy"
+              mkdir -p "${TF_DESTROY_DIR}"
+              printf '%s\n' \
+                'terraform {' \
+                '  required_version = ">= 1.9.0"' \
+                '  backend "gcs" {}' \
+                '  required_providers {' \
+                '    google      = { source = "hashicorp/google", version = ">= 5.0.0, < 7.0.0" }' \
+                '    google-beta = { source = "hashicorp/google-beta", version = ">= 5.0.0, < 7.0.0" }' \
+                '  }' \
+                '}' \
+                'variable "project_id" { type = string }' \
+                'variable "region" {' \
+                '  type    = string' \
+                "  default = \"${DEFAULT_REGION}\"" \
+                '}' \
+                'provider "google" {' \
+                '  project = var.project_id' \
+                '  region  = var.region' \
+                '}' \
+                'provider "google-beta" {' \
+                '  project = var.project_id' \
+                '  region  = var.region' \
+                '}' \
+                > "${TF_DESTROY_DIR}/main.tf"
+              echo "working_directory=${TF_DESTROY_DIR}" >> "$GITHUB_OUTPUT"
+              echo "allow_missing_lockfile=true" >> "$GITHUB_OUTPUT"
+            fi
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [ ! -d "environments/${TF_ENV}" ]; then
+            echo "::notice::Directory environments/${TF_ENV} has been removed; skipping non-destroy deploy."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          elif { [ -z "${PROJECT_ID:-}" ] || [ "${PROJECT_ID}" = "${PENDING_VALUE}" ]; } && [ "${EVENT_NAME}" = "push" ]; then
+            echo "::notice::Awaiting GCP Project Factory apply and Backstage post-apply variable handoff."
+            {
+              echo "### Awaiting GCP Project Factory Handoff"
+              echo "Initial Day-1 deploy was skipped because \`vars.PROJECT_ID\` is not yet populated."
+              echo "Once the Path 1a Project Factory PR is applied, Backstage populates the \`${TF_ENV}\` environment variables and dispatches \`deploy-${TF_ENV}.yaml\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "destroy=false" >> "$GITHUB_OUTPUT"
+            echo "working_directory=environments/${TF_ENV}" >> "$GITHUB_OUTPUT"
+            echo "allow_missing_lockfile=false" >> "$GITHUB_OUTPUT"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup & Init Terraform
+        if: steps.precheck.outputs.ready == 'true'
+        uses: ./.github/actions/tf-setup
+        with:
+          environment_name: "test"
+          project_id: ${{ vars.PROJECT_ID }}
+          workload_identity_provider: ${{ vars.TERRAFORM_SA_WIF }}
+          service_account: ${{ vars.TERRAFORM_SA }}
+          tf_state_bucket: ${{ vars.TF_STATE_BUCKET }}
+          working_directory: ${{ steps.precheck.outputs.working_directory }}
+          allow_missing_lockfile: ${{ steps.precheck.outputs.allow_missing_lockfile }}
+          modules_app_client_id: ${{ vars.FOUNDATION_MODULES_APP_CLIENT_ID || secrets.APP_CLIENT_ID || secrets.APP_ID }}
+          modules_app_private_key: ${{ secrets.FOUNDATION_MODULES_APP_PRIVATE_KEY || secrets.APP_PRIVATE_KEY }}
+
+      - name: Terraform Validate, Plan & Apply
+        if: steps.precheck.outputs.ready == 'true'
+        working-directory: ${{ steps.precheck.outputs.working_directory }}
+        env:
+          DESTROY_MODE: ${{ steps.precheck.outputs.destroy }}
+        run: |
+          if [ "${DESTROY_MODE}" = "true" ]; then
+            terraform plan -destroy -input=false -out=tfplan
+            terraform apply -input=false -auto-approve tfplan
+          else
+            terraform validate
+            terraform plan -input=false -out=tfplan
+            terraform apply -input=false -auto-approve tfplan
+          fi
+
+      - name: Cleanup Git credentials
+        if: always()
+        run: |
+          git config --global --unset-all "http.https://github.com/agco-idp-demo/ai-platform-foundation-modules.git.extraheader" || true
+          git config --global --unset-all "http.https://github.com/agco-idp-demo/ai-platform-foundation-modules.extraheader" || true
+
+      - name: Generate Deployment Audit Record
+        if: steps.precheck.outputs.ready == 'true'
+        working-directory: .
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_ACTOR_VAL: ${{ github.actor }}
+        run: |
+          {
+            echo "### Deployment Audit Record"
+            echo "| Dimension | Value |"
+            echo "|---|---|"
+            echo "| Environment | \`${TF_ENV}\` |"
+            echo "| Commit SHA | \`${COMMIT_SHA}\` |"
+            echo "| Ref / Tag | \`${GITHUB_REF_VAL}\` |"
+            echo "| Deployed By | \`${GITHUB_ACTOR_VAL}\` |"
+            echo "| Timestamp | \`$(date -u +'%Y-%m-%dT%H:%M:%SZ')\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
