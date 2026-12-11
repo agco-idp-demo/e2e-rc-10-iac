@@ -1,0 +1,128 @@
+name: Setup Tenant Terraform
+description: Validates GitHub Environment coordinates, authenticates to GCP and private modules, and runs terraform init.
+
+inputs:
+  environment_name:
+    description: GitHub Environment name for validation error reporting
+    required: true
+  project_id:
+    description: Target GCP Project ID
+    required: true
+  workload_identity_provider:
+    description: GCP Workload Identity Provider resource name
+    required: true
+  service_account:
+    description: GCP Service Account email
+    required: true
+  tf_state_bucket:
+    description: GCS bucket for Terraform remote state
+    required: true
+  working_directory:
+    description: Terraform working directory
+    required: false
+    default: environments/test
+  allow_missing_lockfile:
+    description: Omit -lockfile=readonly when running from an ephemeral destroy stub
+    required: false
+    default: 'false'
+  modules_app_client_id:
+    description: GitHub App Client ID for private foundation modules
+    required: false
+    default: ''
+  modules_app_private_key:
+    description: GitHub App private key for private foundation modules
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Validate Environment Coordinates
+      shell: bash
+      env:
+        ENV_NAME: ${{ inputs.environment_name }}
+        PENDING_VALUE: "pending-handoff"
+        PROJECT_ID: ${{ inputs.project_id }}
+        TERRAFORM_SA: ${{ inputs.service_account }}
+        TERRAFORM_SA_WIF: ${{ inputs.workload_identity_provider }}
+        TF_STATE_BUCKET: ${{ inputs.tf_state_bucket }}
+        TF_WORKING_DIR: ${{ inputs.working_directory }}
+      run: |
+        set -euo pipefail
+        if [ ! -d "${TF_WORKING_DIR}" ]; then
+          echo "::error::Directory ${TF_WORKING_DIR} does not exist."
+          exit 1
+        fi
+        for name in PROJECT_ID TERRAFORM_SA TERRAFORM_SA_WIF TF_STATE_BUCKET; do
+          if [ -z "${!name:-}" ] || [ "${!name}" = "${PENDING_VALUE}" ]; then
+            echo "::error::Set $name in the ${ENV_NAME} GitHub Environment (awaiting Project Factory handoff if '${PENDING_VALUE}')."
+            exit 1
+          fi
+        done
+
+    - name: Authenticate to Google Cloud
+      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+      with:
+        project_id: ${{ inputs.project_id }}
+        workload_identity_provider: ${{ inputs.workload_identity_provider }}
+        service_account: ${{ inputs.service_account }}
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+      with:
+        terraform_version: "1.14.5"
+        terraform_wrapper: false
+
+    - name: Generate token for private module access
+      id: module_token
+      if: ${{ inputs.modules_app_client_id != '' }}
+      uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+      with:
+        client-id: ${{ inputs.modules_app_client_id }}
+        private-key: ${{ inputs.modules_app_private_key }}
+        owner: "agco-idp-demo"
+        repositories: "ai-platform-foundation-modules"
+        permission-contents: read
+
+    - name: Configure Git for private module access
+      if: ${{ steps.module_token.outputs.token != '' }}
+      shell: bash
+      env:
+        MODULE_TOKEN: ${{ steps.module_token.outputs.token }}
+      run: |
+        AUTH_HEADER="$(printf 'x-access-token:%s' "${MODULE_TOKEN}" | base64 | tr -d '\n')"
+        echo "::add-mask::${AUTH_HEADER}"
+        git config --global "http.https://github.com/agco-idp-demo/ai-platform-foundation-modules.git.extraheader" "AUTHORIZATION: basic ${AUTH_HEADER}"
+        git config --global "http.https://github.com/agco-idp-demo/ai-platform-foundation-modules.extraheader" "AUTHORIZATION: basic ${AUTH_HEADER}"
+
+    - name: Terraform Init
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      env:
+        TF_STATE_BUCKET: ${{ inputs.tf_state_bucket }}
+        TF_STATE_PREFIX: "terraform/tenant-iac"
+        ALLOW_MISSING_LOCKFILE: ${{ inputs.allow_missing_lockfile }}
+      run: |
+        set -euo pipefail
+        REPO_NAME="${GITHUB_REPOSITORY##*/}"
+        INIT_LOG="$(mktemp)"
+        trap 'rm -f "${INIT_LOG}"' EXIT
+        LOCK_ARGS=(-lockfile=readonly)
+        if [ "${ALLOW_MISSING_LOCKFILE}" = "true" ]; then LOCK_ARGS=(); fi
+        DELAYS=(10 20 30 30 30)
+        MAX_ATTEMPTS=$(( ${#DELAYS[@]} + 1 ))
+        for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
+          if terraform init -input=false -reconfigure "${LOCK_ARGS[@]}" \
+            -backend-config="bucket=${TF_STATE_BUCKET}" \
+            -backend-config="prefix=${TF_STATE_PREFIX}/${REPO_NAME}/${TF_ENV}" \
+            2>&1 | tee "${INIT_LOG}"; then
+            exit 0
+          fi
+          if [ "${attempt}" -lt "${MAX_ATTEMPTS}" ] && grep -q "iam\.serviceAccounts\.getAccessToken" "${INIT_LOG}"; then
+            delay="${DELAYS[$((attempt - 1))]}"
+            echo "::warning::Terraform init hit transient IAM/WIF propagation 403 (attempt ${attempt}/${MAX_ATTEMPTS}); retrying in ${delay}s..."
+            sleep "${delay}"
+          else
+            exit 1
+          fi
+        done

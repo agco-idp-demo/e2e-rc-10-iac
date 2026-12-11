@@ -1,0 +1,33 @@
+apiVersion: backstage.io/v1alpha1
+kind: System
+metadata:
+  name: "e2e-rc-10"
+  description: "Self-serve cloud system for e2e-rc-10 (ai-platform)"
+  annotations:
+    agco.com/application-name: "AGCO Vision Platform"
+    agco.com/business-unit: "ai-platform"
+    agco.com/cost-center: "cc-1001042"
+    agco.com/golden-path: "ml-modeling"
+    agco.com/brand-alignment: "fendt"
+    agco.com/gcp-project-id: "prj-t-e2e-rc-10-576b"
+    agco.com/gcp-project-id-test: "prj-t-e2e-rc-10-576b"
+spec:
+  owner: "user:default/guest"
+---
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: "e2e-rc-10-iac"
+  description: "Self-serve GCP Terraform infrastructure for e2e-rc-10"
+  annotations:
+    github.com/project-slug: "agco-idp-demo/e2e-rc-10-iac"
+    backstage.io/source-location: "url:https://github.com/agco-idp-demo/e2e-rc-10-iac/"
+  tags:
+    - terraform
+    - gcp
+    - "ml-modeling"
+spec:
+  type: infrastructure
+  lifecycle: experimental
+  owner: "user:default/guest"
+  system: "e2e-rc-10"

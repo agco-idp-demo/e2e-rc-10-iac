@@ -1,0 +1,164 @@
+name: Terraform CI (Plan)
+
+on:
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: '0'
+
+jobs:
+  detect:
+    name: Detect Changed Environments
+    runs-on: "ubuntu-latest"
+    outputs:
+      envs: ${{ steps.envs.outputs.envs }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve Target Environments
+        id: envs
+        run: |
+          set -euo pipefail
+          BASE="${GITHUB_BASE_REF:-main}"
+          CHANGED=$(git diff --name-only "origin/${BASE}...HEAD")
+          RAW_ENVS=$(printf '%s\n' "$CHANGED" | awk -F/ '$1=="environments" && $2!="" {print $2}')
+          NON_ENV_CHANGED=$(printf '%s\n' "$CHANGED" | grep -v '^environments/' || true)
+          if printf '%s\n' "$NON_ENV_CHANGED" | grep -Eq '(^\.github/|^modules/|\.(tf|tf\.json|tfvars|tfvars\.json|hcl)$)'; then
+            RAW_ENVS=$(printf '%s\n%s\n' "$RAW_ENVS" "$(find environments -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true)")
+          fi
+          ENVS=$(printf '%s\n' "$RAW_ENVS" | grep -E '^(test|staging|production)$' | sort -u || true)
+          JSON=$(printf '%s\n' "$ENVS" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          echo "envs=${JSON}" >> "$GITHUB_OUTPUT"
+
+
+  plan:
+    name: Terraform Plan (${{ matrix.env }})
+    needs: detect
+    if: needs.detect.outputs.envs != '[]'
+    runs-on: "ubuntu-latest"
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        env: ${{ fromJson(needs.detect.outputs.envs) }}
+    permissions:
+      contents: read
+      id-token: write
+    # Security boundary: Required Reviewers on `<env>-plan` gate this job and protect Environment secrets
+    # (`FOUNDATION_MODULES_APP_PRIVATE_KEY` MUST be an Environment secret, never an unguarded repo/org secret).
+    environment: ${{ format('{0}-plan', matrix.env) }}
+    env:
+      TF_ENV: ${{ matrix.env }}
+      TF_VAR_project_id: ${{ vars.PROJECT_ID }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Terraform Working Directory
+        id: prep
+        env:
+          DEFAULT_REGION: "europe-west3"
+        run: |
+          set -euo pipefail
+          if [ -d "environments/${TF_ENV}" ]; then
+            echo "working_directory=environments/${TF_ENV}" >> "$GITHUB_OUTPUT"
+            echo "allow_missing_lockfile=false" >> "$GITHUB_OUTPUT"
+            echo "destroy=false" >> "$GITHUB_OUTPUT"
+          else
+            TF_DESTROY_DIR="${RUNNER_TEMP}/tf-destroy"
+            mkdir -p "${TF_DESTROY_DIR}"
+            printf '%s\n' \
+              'terraform {' \
+              '  required_version = ">= 1.9.0"' \
+              '  backend "gcs" {}' \
+              '  required_providers {' \
+              '    google      = { source = "hashicorp/google", version = ">= 5.0.0, < 7.0.0" }' \
+              '    google-beta = { source = "hashicorp/google-beta", version = ">= 5.0.0, < 7.0.0" }' \
+              '  }' \
+              '}' \
+              'variable "project_id" { type = string }' \
+              'variable "region" {' \
+              '  type    = string' \
+              "  default = \"${DEFAULT_REGION}\"" \
+              '}' \
+              'provider "google" {' \
+              '  project = var.project_id' \
+              '  region  = var.region' \
+              '}' \
+              'provider "google-beta" {' \
+              '  project = var.project_id' \
+              '  region  = var.region' \
+              '}' \
+              > "${TF_DESTROY_DIR}/main.tf"
+            echo "working_directory=${TF_DESTROY_DIR}" >> "$GITHUB_OUTPUT"
+            echo "allow_missing_lockfile=true" >> "$GITHUB_OUTPUT"
+            echo "destroy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup & Init Terraform
+        uses: ./.github/actions/tf-setup
+        with:
+          environment_name: ${{ format('{0}-plan', matrix.env) }}
+          project_id: ${{ vars.PROJECT_ID }}
+          workload_identity_provider: ${{ vars.TERRAFORM_PLAN_SA_WIF || vars.TERRAFORM_SA_WIF }}
+          service_account: ${{ vars.TERRAFORM_PLAN_SA || vars.TERRAFORM_SA }}
+          tf_state_bucket: ${{ vars.TF_STATE_BUCKET }}
+          working_directory: ${{ steps.prep.outputs.working_directory }}
+          allow_missing_lockfile: ${{ steps.prep.outputs.allow_missing_lockfile }}
+          modules_app_client_id: ${{ vars.FOUNDATION_MODULES_APP_CLIENT_ID || secrets.APP_CLIENT_ID || secrets.APP_ID }}
+          modules_app_private_key: ${{ secrets.FOUNDATION_MODULES_APP_PRIVATE_KEY || secrets.APP_PRIVATE_KEY }}
+
+      - name: Terraform Format, Validate & Plan
+        working-directory: ${{ steps.prep.outputs.working_directory }}
+        env:
+          DESTROY_MODE: ${{ steps.prep.outputs.destroy }}
+        run: |
+          if [ "${DESTROY_MODE}" = "true" ]; then
+            terraform plan -destroy -input=false -lock=false
+          else
+            terraform fmt -check -recursive
+            terraform validate
+            terraform plan -input=false -lock=false
+          fi
+
+      - name: Cleanup Git credentials
+        if: always()
+        run: |
+          git config --global --unset-all "http.https://github.com/agco-idp-demo/ai-platform-foundation-modules.git.extraheader" || true
+          git config --global --unset-all "http.https://github.com/agco-idp-demo/ai-platform-foundation-modules.extraheader" || true
+
+  terraform_plan:
+    name: Terraform Plan
+    needs: [detect, plan]
+    if: ${{ always() && !cancelled() }}
+    runs-on: "ubuntu-latest"
+    steps:
+      - name: Verify Plan Gate
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          DETECTED_ENVS: ${{ needs.detect.outputs.envs }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+        run: |
+          if [ "${DETECT_RESULT}" != "success" ]; then exit 1; fi
+          if [ "${DETECTED_ENVS}" != "[]" ] && [ "${PLAN_RESULT}" != "success" ]; then exit 1; fi
+
